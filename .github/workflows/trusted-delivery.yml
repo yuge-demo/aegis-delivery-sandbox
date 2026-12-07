@@ -12,8 +12,6 @@ on:
 permissions:
   contents: read
   pull-requests: read
-  actions: read
-  statuses: write
 
 concurrency:
   group: synthetic-trusted-ledger
@@ -32,7 +30,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-      - name: Resolve current PR head and emit pending status
+      - name: Resolve current PR head
         id: identity
         shell: bash
         run: |
@@ -45,48 +43,83 @@ jobs:
           [[ "$(jq -r .base.ref <<< "$p")" == main && "$(jq -r .state <<< "$p")" == open ]]
           git fetch --no-tags origin "$base" "$head"
           printf 'HEAD=%s\nBASE=%s\n' "$head" "$base" >> "$GITHUB_ENV"
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$head" -f context='sandbox/trusted-head' -f state=pending >/dev/null
-      - name: Restore prior trusted run ledger
+      - name: Mint App token for PR-head statuses only
+        id: status-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.SANDBOX_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SANDBOX_APP_PRIVATE_KEY }}
+          permission-statuses: write
+      - name: Publish independent App pending status
+        id: pending
+        env:
+          GH_TOKEN: ${{ steps.status-token.outputs.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" \
+            -f context='sandbox/app-trusted-head' -f state=pending >/dev/null
+      - name: Mint App token for protected ledger only
+        id: ledger-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.SANDBOX_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SANDBOX_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Restore ledger from protected branch
         id: restore
         shell: bash
+        env:
+          GH_TOKEN: ${{ steps.ledger-token.outputs.token }}
         run: |
           set -euo pipefail
           folder="$RUNNER_TEMP/ledger"
-          mkdir -p "$folder"
-          previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/trusted-delivery.yml/runs?branch=main&event=workflow_dispatch&status=completed&per_page=25" --jq '.workflow_runs[0].id // empty')
-          if [[ -n "$previous" ]]; then
-            gh run download "$previous" --repo "$GITHUB_REPOSITORY" --name sandbox-ledger --dir "$folder"
-            test -s "$folder/review.sqlite"
-            printf 'Restored ledger from trusted run %s\n' "$previous"
-          else
-            printf 'Initial trusted ledger\n'
-          fi
+          mkdir -m 700 "$folder"
+          payload=$(gh api "repos/$GITHUB_REPOSITORY/contents/ledger/review.sqlite?ref=sandbox-ledger")
+          jq -er .content <<< "$payload" | base64 -d > "$folder/review.sqlite"
+          test -s "$folder/review.sqlite"
+          blob=$(jq -er .sha <<< "$payload")
+          printf 'LEDGER_BLOB=%s\n' "$blob" >> "$GITHUB_ENV"
+          cp "$folder/review.sqlite" "$folder/before.sqlite"
+          printf 'Restored protected ledger blob %s\n' "$blob"
       - name: Verify signed review for current head
         id: gate
         env:
           TEST_REVIEW_APPROVAL: ${{ secrets.TEST_REVIEW_APPROVAL }}
         run: python3 gate.py
-      - name: Persist ledger for later trusted runs
+      - name: Persist consumed approval with current blob as a precondition
         id: persist
-        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: sandbox-ledger
-          path: ${{ runner.temp }}/ledger/review.sqlite
-          if-no-files-found: error
-          retention-days: 7
-      - name: Publish verdict for the verified PR commit
-        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         shell: bash
         env:
+          GH_TOKEN: ${{ steps.ledger-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          ledger="$RUNNER_TEMP/ledger/review.sqlite"
+          if cmp -s "$ledger" "$RUNNER_TEMP/ledger/before.sqlite"; then
+            echo "Protected ledger did not change."
+            exit 0
+          fi
+          python3 - "$ledger" "$LEDGER_BLOB" <<'PY' | gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/ledger/review.sqlite" --input - --jq '.commit.sha'
+          import base64
+          import json
+          import sys
+          from pathlib import Path
+          print(json.dumps({"message": "Record consumed synthetic approval", "branch": "sandbox-ledger",
+                            "sha": sys.argv[2], "content": base64.b64encode(Path(sys.argv[1]).read_bytes()).decode()}))
+          PY
+      - name: Publish verdict for the verified PR commit
+        if: ${{ !cancelled() && steps.pending.outcome == 'success' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.status-token.outputs.token }}
+          READ_TOKEN: ${{ github.token }}
           GATE: ${{ steps.gate.outcome }}
           LEDGER: ${{ steps.persist.outcome }}
         run: |
           set -euo pipefail
           verdict=failure
-          current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.head.sha,.base.sha,.state] | @tsv')
+          current=$(GH_TOKEN="$READ_TOKEN" gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.head.sha,.base.sha,.state] | @tsv')
           if [[ "$GATE" == success && "$LEDGER" == success && "$current" == "$HEAD"$'\t'"$BASE"$'\t'open ]]; then
             verdict=success
           fi
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f context='sandbox/trusted-head' -f state="$verdict" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '{state,sha:.url}'
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f context='sandbox/app-trusted-head' -f state="$verdict" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '{state,sha:.url}'
           test "$verdict" == success
