@@ -1,0 +1,25 @@
+name: Synthetic wrong-source acceptance fixture
+on:
+  workflow_dispatch:
+    inputs:
+      head:
+        required: true
+        type: string
+
+permissions:
+  statuses: write
+
+jobs:
+  wrong-source:
+    if: ${{ github.repository == 'yuge-demo/aegis-delivery-sandbox' && startsWith(github.ref, 'refs/heads/sandbox/') }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HEAD_TO_TEST: ${{ inputs.head }}
+    steps:
+      - name: Submit a same-name status using the ordinary Actions identity
+        run: |
+          test "$HEAD_TO_TEST" = "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_TO_TEST" \
+            -f context='sandbox/app-trusted-head' -f state=success \
+            -f description='Synthetic wrong-source acceptance fixture'
