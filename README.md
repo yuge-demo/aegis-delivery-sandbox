@@ -6,3 +6,5 @@ signatures against the current PR commit. The hosted workflow preserves its
 SQLite test ledger between runs through artifacts from the trusted workflow.
 
 Synthetic normal delivery candidate.
+
+Second synthetic revision.
