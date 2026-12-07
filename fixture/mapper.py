@@ -3,3 +3,5 @@ def normalize_column(name):
 
 def release_message(version):
     return f"Synthetic release {version}"
+
+# New synthetic post-review change.
